@@ -1,0 +1,135 @@
+name: Devin Enablement Trigger
+
+# Event-driven trigger: when a maintainer applies `devin-triage` or
+# `devin-remediate` to an issue, this Action calls the Devin API with the
+# full prompt, structured-output schema (triage), and ACU limits — identical
+# to the dashboard path.
+#
+# Required repo secrets:
+#   DEVIN_API_KEY  - Devin service-user token (ManageOrgSessions)
+#   DEVIN_ORG_ID   - org-... from Devin settings
+#
+# The orchestrator backend discovers these sessions by polling the Devin API
+# for sessions tagged "devin-orchestrator" + "issue-N".
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  issues: write
+
+jobs:
+  start-devin:
+    if: >
+      github.event.label.name == 'devin-triage' ||
+      github.event.label.name == 'devin-remediate'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create Devin session
+        id: devin
+        env:
+          DEVIN_API_KEY: ${{ secrets.DEVIN_API_KEY }}
+          DEVIN_ORG_ID: ${{ secrets.DEVIN_ORG_ID }}
+          LABEL: ${{ github.event.label.name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          if [ "$LABEL" = "devin-triage" ]; then
+            ROLE="triage"
+            ACU_LIMIT=5
+
+            PROMPT=$(jq -n --arg repo "$REPO" \
+              --arg num "$ISSUE_NUMBER" --arg title "$ISSUE_TITLE" \
+              --arg body "$ISSUE_BODY" \
+              '"You are acting as a senior AI enablement engineer evaluating whether the following GitHub issue in the Apache Superset repository is suitable for autonomous Devin remediation.\n\n**Repository:** \($repo)\n**Issue #\($num): \($title)**\n\n\($body)\n\n## Constraints\n- DO NOT modify any files.\n- DO NOT create a branch.\n- DO NOT open a pull request.\n- Spend no more than 10 minutes investigating.\n\n## Analyze\n- Issue clarity and how well-bounded the work is\n- The most likely code areas involved (concrete file paths)\n- Reproduction evidence or the expected vs. actual behavior\n- Testability — can the fix be validated with existing or easily-added tests?\n- Risk level — could a fix here break unrelated code paths?\n- Whether product or design judgment is required (if so, it is NOT Devin-ready)\n\n## Return (via structured output)\nProvide your assessment using the required structured output schema:\n- readiness_score (0-100)\n- readiness_level (High / Medium / Low)\n- recommendation (Proceed / Needs human clarification / Not suitable)\n- likely_files (array of file paths)\n- suggested_validation (a concrete test command or manual verification step)\n- risk_notes (one short paragraph)\n- remediation_prompt (the exact prompt you would hand to a remediation agent to fix this issue, including acceptance criteria and guardrails)"')
+
+            SCHEMA='{
+              "type":"object",
+              "properties":{
+                "readiness_score":{"type":"integer","minimum":0,"maximum":100},
+                "readiness_level":{"type":"string","enum":["High","Medium","Low"]},
+                "recommendation":{"type":"string","enum":["Proceed","Needs human clarification","Not suitable"]},
+                "likely_files":{"type":"array","items":{"type":"string"}},
+                "suggested_validation":{"type":"string"},
+                "risk_notes":{"type":"string"},
+                "remediation_prompt":{"type":"string"}
+              },
+              "required":["readiness_score","readiness_level","recommendation","likely_files","suggested_validation","risk_notes","remediation_prompt"]
+            }'
+
+            PAYLOAD=$(jq -n \
+              --argjson prompt "$PROMPT" \
+              --arg repo "$REPO" \
+              --arg title "Triage: Superset issue #$ISSUE_NUMBER" \
+              --argjson acu "$ACU_LIMIT" \
+              --argjson schema "$SCHEMA" \
+              --argjson tags '["devin-orchestrator","triage","issue-'"$ISSUE_NUMBER"'"]' \
+              '{prompt: $prompt, repos: [$repo], title: $title, max_acu_limit: $acu, structured_output_schema: $schema, tags: $tags, idempotent: false}')
+          else
+            ROLE="remediation"
+            ACU_LIMIT=30
+
+            PROMPT=$(jq -n --arg repo "$REPO" \
+              --arg num "$ISSUE_NUMBER" --arg title "$ISSUE_TITLE" \
+              --arg body "$ISSUE_BODY" \
+              '"You are Devin acting as an autonomous maintainer for the repository \($repo) (an Apache Superset fork).\n\n**Issue #\($num): \($title)**\n\n\($body)\n\n## Task\nFix this issue.\n\n## Requirements\n- Make the smallest safe code change that resolves the issue.\n- Add or update regression tests where practical.\n- Run the project test suite for validation.\n- Open a pull request whose description includes: root cause, files changed, validation performed, assumptions made, and remaining risks.\n- Add the devin-generated label to the PR.\n\n## Guardrails\n- Do NOT auto-merge.\n- Do NOT make broad refactors or touch unrelated files.\n- Do NOT modify CI/CD configuration.\n- Keep the diff focused (ideally under ~200 lines).\n- Follow the repository contribution standards (run pre-commit if available)."')
+
+            PAYLOAD=$(jq -n \
+              --argjson prompt "$PROMPT" \
+              --arg repo "$REPO" \
+              --arg title "Remediate: Superset issue #$ISSUE_NUMBER" \
+              --argjson acu "$ACU_LIMIT" \
+              --argjson tags '["devin-orchestrator","remediation","issue-'"$ISSUE_NUMBER"'"]' \
+              '{prompt: $prompt, repos: [$repo], title: $title, max_acu_limit: $acu, tags: $tags, idempotent: false}')
+          fi
+
+          HTTP_RESPONSE=$(curl -sS -w "\n%{http_code}" -X POST \
+            "https://api.devin.ai/v3/organizations/$DEVIN_ORG_ID/sessions" \
+            -H "Authorization: Bearer $DEVIN_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD")
+
+          STATUS=$(echo "$HTTP_RESPONSE" | tail -n1)
+          BODY=$(echo "$HTTP_RESPONSE" | sed '$d')
+
+          if [[ "$STATUS" != "200" && "$STATUS" != "201" ]]; then
+            echo "::error::Failed to create Devin session (HTTP $STATUS): $BODY"
+            exit 1
+          fi
+
+          SESSION_URL=$(echo "$BODY" | jq -r '.url // empty')
+          echo "session_url=$SESSION_URL" >> "$GITHUB_OUTPUT"
+          echo "role=$ROLE" >> "$GITHUB_OUTPUT"
+
+      - name: Comment session link on issue
+        if: success() && steps.devin.outputs.session_url != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          SESSION_URL: ${{ steps.devin.outputs.session_url }}
+          ROLE: ${{ steps.devin.outputs.role }}
+        with:
+          script: |
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `Devin ${process.env.ROLE} session started: ${process.env.SESSION_URL}`
+            });
+
+      - name: Comment failure on issue
+        if: failure()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body: `Failed to start Devin session. See the [workflow run](${runUrl}) for details.`
+            });
