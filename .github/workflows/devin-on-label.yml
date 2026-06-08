@@ -10,7 +10,7 @@ name: Devin Enablement Trigger
 #   DEVIN_ORG_ID   - org-... from Devin settings
 #
 # The orchestrator backend discovers these sessions by polling the Devin API
-# for sessions tagged "enablement-console" + "issue-N".
+# for sessions tagged "devin-orchestrator" + "issue-N".
 
 on:
   issues:
@@ -68,7 +68,7 @@ jobs:
               --arg title "Triage: Superset issue #$ISSUE_NUMBER" \
               --argjson acu "$ACU_LIMIT" \
               --argjson schema "$SCHEMA" \
-              --argjson tags '["enablement-console","triage","issue-'"$ISSUE_NUMBER"'"]' \
+              --argjson tags '["devin-orchestrator","triage","issue-'"$ISSUE_NUMBER"'"]' \
               '{prompt: $prompt, repos: [$repo], title: $title, max_acu_limit: $acu, structured_output_schema: $schema, tags: $tags, idempotent: false}')
           else
             ROLE="remediation"
@@ -84,7 +84,7 @@ jobs:
               --arg repo "$REPO" \
               --arg title "Remediate: Superset issue #$ISSUE_NUMBER" \
               --argjson acu "$ACU_LIMIT" \
-              --argjson tags '["enablement-console","remediation","issue-'"$ISSUE_NUMBER"'"]' \
+              --argjson tags '["devin-orchestrator","remediation","issue-'"$ISSUE_NUMBER"'"]' \
               '{prompt: $prompt, repos: [$repo], title: $title, max_acu_limit: $acu, tags: $tags, idempotent: false}')
           fi
 
