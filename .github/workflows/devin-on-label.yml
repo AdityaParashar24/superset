@@ -1,0 +1,74 @@
+name: Devin Enablement Trigger
+
+# Event-driven trigger: when a maintainer applies `devin-triage` or
+# `devin-remediate` to an issue, this Action calls the Devin API directly
+# and comments the session link on the issue.
+#
+# Required repo secrets:
+#   DEVIN_API_KEY  - Devin service-user token (ManageOrgSessions)
+#   DEVIN_ORG_ID   - org-... from Devin settings
+#
+# The orchestrator backend discovers these sessions by polling the Devin API
+# for sessions tagged "enablement-console" + "issue-N".
+
+on:
+  issues:
+    types: [labeled]
+
+jobs:
+  start-devin:
+    if: >
+      github.event.label.name == 'devin-triage' ||
+      github.event.label.name == 'devin-remediate'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Start Devin session
+        env:
+          DEVIN_API_KEY: ${{ secrets.DEVIN_API_KEY }}
+          DEVIN_ORG_ID: ${{ secrets.DEVIN_ORG_ID }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LABEL: ${{ github.event.label.name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          if [ "$LABEL" = "devin-triage" ]; then
+            ROLE="triage"
+            PROMPT="Triage Superset issue #$ISSUE_NUMBER: $ISSUE_TITLE"
+          else
+            ROLE="remediation"
+            PROMPT="Remediate Superset issue #$ISSUE_NUMBER: $ISSUE_TITLE"
+          fi
+
+          TAGS=$(jq -n \
+            --arg role "$ROLE" \
+            --arg issue "issue-$ISSUE_NUMBER" \
+            '["enablement-console", $role, $issue]')
+
+          BODY=$(jq -n \
+            --arg prompt "$PROMPT" \
+            --arg repo "$REPO" \
+            --argjson tags "$TAGS" \
+            '{prompt: $prompt, repos: [$repo], tags: $tags}')
+
+          RESPONSE=$(curl -sS -X POST \
+            "https://api.devin.ai/v3/organizations/$DEVIN_ORG_ID/sessions" \
+            -H "Authorization: Bearer $DEVIN_API_KEY" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+
+          SESSION_URL=$(echo "$RESPONSE" | jq -r '.url // empty')
+
+          if [ -z "$SESSION_URL" ]; then
+            echo "::error::Failed to create Devin session"
+            echo "$RESPONSE"
+            exit 1
+          fi
+
+          # Comment session link on the issue
+          curl -sS -X POST \
+            "https://api.github.com/repos/$REPO/issues/$ISSUE_NUMBER/comments" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -d "$(jq -n --arg body "Devin $ROLE session started: $SESSION_URL" '{body: $body}')"
