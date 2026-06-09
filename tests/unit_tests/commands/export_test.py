@@ -231,3 +231,39 @@ def test_export_tags_raises_on_mix_of_valid_and_invalid_chart_ids(
 
     with pytest.raises(ChartNotFoundError):
         ExportTagsCommand._file_content(chart_ids=[1, 99999])
+
+
+def test_export_tags_valid_ids_returns_yaml(mocker: MockerFixture) -> None:
+    """Valid dashboard and chart IDs produce correct YAML output."""
+    from superset.commands.tag.export import ExportTagsCommand
+    from superset.tags.models import TagType
+
+    dash_tag = MagicMock()
+    dash_tag.name = "dash-tag"
+    dash_tag.description = "A dashboard tag"
+    dash_tag.type = TagType.custom
+
+    dashboard = MagicMock()
+    dashboard.tags = [dash_tag]
+
+    chart_tag = MagicMock()
+    chart_tag.name = "chart-tag"
+    chart_tag.description = "A chart tag"
+
+    chart = MagicMock()
+    chart.tags = [chart_tag]
+
+    mocker.patch(
+        "superset.commands.tag.export.DashboardDAO.find_by_id",
+        return_value=dashboard,
+    )
+    mocker.patch(
+        "superset.commands.tag.export.ChartDAO.find_by_id",
+        return_value=chart,
+    )
+
+    result = ExportTagsCommand._file_content(dashboard_ids=[1], chart_ids=[2])
+    payload = yaml.safe_load(result)
+    assert len(payload["tags"]) == 2
+    names = {t["tag_name"] for t in payload["tags"]}
+    assert names == {"dash-tag", "chart-tag"}

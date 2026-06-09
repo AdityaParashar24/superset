@@ -62,7 +62,7 @@ class ExportTagsCommand:
         for dashboard_id in dashboard_ids:
             dashboard = DashboardDAO.find_by_id(dashboard_id)
             if dashboard is None:
-                raise DashboardNotFoundError()
+                raise DashboardNotFoundError(str(dashboard_id))
             obj_tags = dashboard.tags if hasattr(dashboard, "tags") else []
             tags.extend(
                 {"tag_name": tag.name, "description": tag.description}
