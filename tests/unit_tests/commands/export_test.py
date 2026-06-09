@@ -16,7 +16,7 @@
 # under the License.
 # pylint: disable=invalid-name, unused-argument, import-outside-toplevel
 
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
@@ -38,7 +38,9 @@ def test_export_assets_command(mocker: MockerFixture) -> None:
     ExportDatabasesCommand.return_value.run.return_value = [
         (
             "metadata.yaml",
-            lambda: "version: 1.0.0\ntype: Database\ntimestamp: '2022-01-01T00:00:00+00:00'\n",  # noqa: E501
+            lambda: (
+                "version: 1.0.0\ntype: Database\ntimestamp: '2022-01-01T00:00:00+00:00'\n"  # noqa: E501
+            ),
         ),
         ("databases/example.yaml", lambda: "<DATABASE CONTENTS>"),
     ]
@@ -48,7 +50,9 @@ def test_export_assets_command(mocker: MockerFixture) -> None:
     ExportDatasetsCommand.return_value.run.return_value = [
         (
             "metadata.yaml",
-            lambda: "version: 1.0.0\ntype: Dataset\ntimestamp: '2022-01-01T00:00:00+00:00'\n",  # noqa: E501
+            lambda: (
+                "version: 1.0.0\ntype: Dataset\ntimestamp: '2022-01-01T00:00:00+00:00'\n"  # noqa: E501
+            ),
         ),
         ("datasets/example/dataset.yaml", lambda: "<DATASET CONTENTS>"),
     ]
@@ -58,7 +62,9 @@ def test_export_assets_command(mocker: MockerFixture) -> None:
     ExportChartsCommand.return_value.run.return_value = [
         (
             "metadata.yaml",
-            lambda: "version: 1.0.0\ntype: Slice\ntimestamp: '2022-01-01T00:00:00+00:00'\n",  # noqa: E501
+            lambda: (
+                "version: 1.0.0\ntype: Slice\ntimestamp: '2022-01-01T00:00:00+00:00'\n"
+            ),
         ),
         ("charts/pie.yaml", lambda: "<CHART CONTENTS>"),
     ]
@@ -68,7 +74,9 @@ def test_export_assets_command(mocker: MockerFixture) -> None:
     ExportDashboardsCommand.return_value.run.return_value = [
         (
             "metadata.yaml",
-            lambda: "version: 1.0.0\ntype: Dashboard\ntimestamp: '2022-01-01T00:00:00+00:00'\n",  # noqa: E501
+            lambda: (
+                "version: 1.0.0\ntype: Dashboard\ntimestamp: '2022-01-01T00:00:00+00:00'\n"  # noqa: E501
+            ),
         ),
         ("dashboards/sales.yaml", lambda: "<DASHBOARD CONTENTS>"),
     ]
@@ -78,7 +86,9 @@ def test_export_assets_command(mocker: MockerFixture) -> None:
     ExportSavedQueriesCommand.return_value.run.return_value = [
         (
             "metadata.yaml",
-            lambda: "version: 1.0.0\ntype: SavedQuery\ntimestamp: '2022-01-01T00:00:00+00:00'\n",  # noqa: E501
+            lambda: (
+                "version: 1.0.0\ntype: SavedQuery\ntimestamp: '2022-01-01T00:00:00+00:00'\n"  # noqa: E501
+            ),
         ),
         ("queries/example/metric.yaml", lambda: "<SAVED QUERY CONTENTS>"),
     ]
@@ -155,3 +165,69 @@ def test_export_tags_with_charts_dashboards(
         assert all(
             file_content_func() != "tag:\n- tag_1" for _, file_content_func in result
         )
+
+
+def test_export_tags_raises_dashboard_not_found(mocker: MockerFixture) -> None:
+    """ExportTagsCommand._file_content raises DashboardNotFoundError for invalid IDs."""
+    from superset.commands.dashboard.exceptions import DashboardNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    mocker.patch(
+        "superset.commands.tag.export.DashboardDAO.find_by_id",
+        return_value=None,
+    )
+
+    with pytest.raises(DashboardNotFoundError):
+        ExportTagsCommand._file_content(dashboard_ids=[99999])
+
+
+def test_export_tags_raises_chart_not_found(mocker: MockerFixture) -> None:
+    """ExportTagsCommand._file_content raises ChartNotFoundError for invalid IDs."""
+    from superset.commands.chart.exceptions import ChartNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    mocker.patch(
+        "superset.commands.tag.export.ChartDAO.find_by_id",
+        return_value=None,
+    )
+
+    with pytest.raises(ChartNotFoundError):
+        ExportTagsCommand._file_content(chart_ids=[99999])
+
+
+def test_export_tags_raises_on_mix_of_valid_and_invalid_dashboard_ids(
+    mocker: MockerFixture,
+) -> None:
+    """Raises DashboardNotFoundError when one ID in a list is invalid."""
+    from superset.commands.dashboard.exceptions import DashboardNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    valid_dashboard = MagicMock()
+    valid_dashboard.tags = []
+
+    mocker.patch(
+        "superset.commands.tag.export.DashboardDAO.find_by_id",
+        side_effect=[valid_dashboard, None],
+    )
+
+    with pytest.raises(DashboardNotFoundError):
+        ExportTagsCommand._file_content(dashboard_ids=[1, 99999])
+
+
+def test_export_tags_raises_on_mix_of_valid_and_invalid_chart_ids(
+    mocker: MockerFixture,
+) -> None:
+    """Raises ChartNotFoundError when one ID in a list is invalid."""
+    from superset.commands.chart.exceptions import ChartNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    valid_chart = MagicMock()
+    valid_chart.tags = []
+
+    mocker.patch(
+        "superset.commands.tag.export.ChartDAO.find_by_id",
+        side_effect=[valid_chart, None],
+    )
+
+    with pytest.raises(ChartNotFoundError):
+        ExportTagsCommand._file_content(chart_ids=[1, 99999])
