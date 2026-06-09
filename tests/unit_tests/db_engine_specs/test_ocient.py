@@ -17,19 +17,141 @@
 
 # pylint: disable=import-outside-toplevel
 
+import re
 from typing import Any, Callable
+from unittest.mock import patch
 
 import pytest
 
 from superset.db_engine_specs.ocient import (
+    _linestring_to_geo_json,
     _point_list_to_wkt,
+    _point_to_geo_json,
+    _polygon_to_geo_json,
     _sanitized_ocient_type_codes,
 )
 from superset.errors import ErrorLevel, SupersetError, SupersetErrorType
 
+# ---------------------------------------------------------------------------
+# Lightweight mocks for pyocient types so tests run without the proprietary
+# pyocient driver (and without shapely / geojson).
+# ---------------------------------------------------------------------------
 
-def ocient_is_installed() -> bool:
-    return len(_sanitized_ocient_type_codes) > 0
+_MOCK_TYPE_ST_POINT = 100
+_MOCK_TYPE_ST_LINESTRING = 101
+_MOCK_TYPE_ST_POLYGON = 102
+
+
+class _MockSTPoint:
+    """Stand-in for pyocient._STPoint."""
+
+    def __init__(self, long: float, lat: float) -> None:
+        self.long = long
+        self.lat = lat
+
+    def __str__(self) -> str:
+        return f"POINT({self.long} {self.lat})"
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, _MockSTPoint):
+            return NotImplemented
+        return self.long == other.long and self.lat == other.lat
+
+    def __ne__(self, other: object) -> bool:
+        if not isinstance(other, _MockSTPoint):
+            return NotImplemented
+        return not self.__eq__(other)
+
+
+class _MockSTLinestring:
+    """Stand-in for pyocient._STLinestring."""
+
+    def __init__(self, points: list[_MockSTPoint]) -> None:
+        self.points = points
+
+    def __str__(self) -> str:
+        if not self.points:
+            return "LINESTRING EMPTY"
+        coords = ", ".join(f"{p.long} {p.lat}" for p in self.points)
+        return f"LINESTRING({coords})"
+
+
+class _MockSTPolygon:
+    """Stand-in for pyocient._STPolygon."""
+
+    def __init__(
+        self, exterior: list[_MockSTPoint], holes: list[list[_MockSTPoint]]
+    ) -> None:
+        self.exterior = exterior
+        self.holes = holes
+
+    def __str__(self) -> str:
+        if not self.exterior:
+            return "POLYGON EMPTY"
+        ext_coords = ", ".join(f"{p.long} {p.lat}" for p in self.exterior)
+        rings = [f"({ext_coords})"]
+        for hole in self.holes:
+            hole_coords = ", ".join(f"{p.long} {p.lat}" for p in hole)
+            rings.append(f"({hole_coords})")
+        return f"POLYGON({', '.join(rings)})"
+
+
+def _mock_wkt_to_geo_json(wkt_str: str) -> dict[str, Any]:
+    """Minimal WKT \u2192 GeoJSON Feature converter for testing (no shapely/geojson)."""
+    wkt_str = wkt_str.strip()
+
+    if "EMPTY" in wkt_str or "inf" in wkt_str:
+        return {"geometry": None, "properties": {}, "type": "Feature"}
+
+    def _num(s: str) -> int | float:
+        return float(s) if "." in s else int(s)
+
+    if wkt_str.startswith("POINT"):
+        inner = wkt_str[len("POINT(") : -1]
+        return {
+            "geometry": {
+                "coordinates": [_num(x) for x in inner.split()],
+                "type": "Point",
+            },
+            "properties": {},
+            "type": "Feature",
+        }
+
+    if wkt_str.startswith("LINESTRING"):
+        inner = wkt_str[len("LINESTRING(") : -1]
+        return {
+            "geometry": {
+                "coordinates": [
+                    [_num(x) for x in p.strip().split()] for p in inner.split(",")
+                ],
+                "type": "LineString",
+            },
+            "properties": {},
+            "type": "Feature",
+        }
+
+    if wkt_str.startswith("POLYGON"):
+        content = wkt_str[len("POLYGON(") : -1]
+        rings: list[list[list[int | float]]] = []
+        for ring_match in re.finditer(r"\(([^)]+)\)", content):
+            ring_str = ring_match.group(1)
+            rings.append(
+                [[_num(x) for x in p.strip().split()] for p in ring_str.split(",")]
+            )
+        return {
+            "geometry": {"coordinates": rings, "type": "Polygon"},
+            "properties": {},
+            "type": "Feature",
+        }
+
+    raise ValueError(f"Unsupported WKT: {wkt_str}")
+
+
+_MOCK_SANITIZED_TYPE_CODES: dict[int, Callable[..., Any]] = {
+    _MOCK_TYPE_ST_POINT: _point_to_geo_json,
+    _MOCK_TYPE_ST_LINESTRING: _linestring_to_geo_json,
+    _MOCK_TYPE_ST_POLYGON: _polygon_to_geo_json,
+}
 
 
 # (msg,expected)
@@ -226,16 +348,11 @@ def test_connection_errors(msg: str, expected: SupersetError) -> None:
 def _generate_gis_type_sanitization_test_cases() -> list[
     tuple[str, int, Any, dict[str, Any]]
 ]:
-    if not ocient_is_installed():
-        return []
-
-    from pyocient import _STLinestring, _STPoint, _STPolygon, TypeCodes
-
     return [
         (
             "empty_point",
-            TypeCodes.ST_POINT,
-            _STPoint(long=float("inf"), lat=float("inf")),
+            _MOCK_TYPE_ST_POINT,
+            _MockSTPoint(long=float("inf"), lat=float("inf")),
             {
                 "geometry": None,
                 "properties": {},
@@ -244,8 +361,8 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "valid_point",
-            TypeCodes.ST_POINT,
-            _STPoint(long=float(33), lat=float(45)),
+            _MOCK_TYPE_ST_POINT,
+            _MockSTPoint(long=float(33), lat=float(45)),
             {
                 "geometry": {
                     "coordinates": [33.0, 45.0],
@@ -257,8 +374,8 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "empty_line",
-            TypeCodes.ST_LINESTRING,
-            _STLinestring([]),
+            _MOCK_TYPE_ST_LINESTRING,
+            _MockSTLinestring([]),
             {
                 "geometry": None,
                 "properties": {},
@@ -267,9 +384,9 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "valid_line",
-            TypeCodes.ST_LINESTRING,
-            _STLinestring(
-                [_STPoint(long=t[0], lat=t[1]) for t in [(1, 0), (1, 1), (1, 2)]]
+            _MOCK_TYPE_ST_LINESTRING,
+            _MockSTLinestring(
+                [_MockSTPoint(long=t[0], lat=t[1]) for t in [(1, 0), (1, 1), (1, 2)]]
             ),
             {
                 "geometry": {
@@ -282,8 +399,8 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "downcast_line_to_point",
-            TypeCodes.ST_LINESTRING,
-            _STLinestring([_STPoint(long=t[0], lat=t[1]) for t in [(1, 0)]]),
+            _MOCK_TYPE_ST_LINESTRING,
+            _MockSTLinestring([_MockSTPoint(long=t[0], lat=t[1]) for t in [(1, 0)]]),
             {
                 "geometry": {
                     "coordinates": [1, 0],
@@ -295,8 +412,8 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "empty_polygon",
-            TypeCodes.ST_POLYGON,
-            _STPolygon(exterior=[], holes=[]),
+            _MOCK_TYPE_ST_POLYGON,
+            _MockSTPolygon(exterior=[], holes=[]),
             {
                 "geometry": None,
                 "properties": {},
@@ -305,10 +422,10 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "valid_polygon_no_holes",
-            TypeCodes.ST_POLYGON,
-            _STPolygon(
+            _MOCK_TYPE_ST_POLYGON,
+            _MockSTPolygon(
                 exterior=[
-                    _STPoint(long=t[0], lat=t[1]) for t in [(1, 0), (1, 1), (1, 0)]
+                    _MockSTPoint(long=t[0], lat=t[1]) for t in [(1, 0), (1, 1), (1, 0)]
                 ],
                 holes=[],
             ),
@@ -323,14 +440,20 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "valid_polygon_with_holes",
-            TypeCodes.ST_POLYGON,
-            _STPolygon(
+            _MOCK_TYPE_ST_POLYGON,
+            _MockSTPolygon(
                 exterior=[
-                    _STPoint(long=t[0], lat=t[1]) for t in [(1, 0), (1, 1), (1, 0)]
+                    _MockSTPoint(long=t[0], lat=t[1]) for t in [(1, 0), (1, 1), (1, 0)]
                 ],
                 holes=[
-                    [_STPoint(long=t[0], lat=t[1]) for t in [(2, 0), (2, 1), (2, 0)]],
-                    [_STPoint(long=t[0], lat=t[1]) for t in [(3, 0), (3, 1), (3, 0)]],
+                    [
+                        _MockSTPoint(long=t[0], lat=t[1])
+                        for t in [(2, 0), (2, 1), (2, 0)]
+                    ],
+                    [
+                        _MockSTPoint(long=t[0], lat=t[1])
+                        for t in [(3, 0), (3, 1), (3, 0)]
+                    ],
                 ],
             ),
             {
@@ -348,9 +471,9 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "downcast_poly_to_point",
-            TypeCodes.ST_POLYGON,
-            _STPolygon(
-                exterior=[_STPoint(long=t[0], lat=t[1]) for t in [(1, 0)]],
+            _MOCK_TYPE_ST_POLYGON,
+            _MockSTPolygon(
+                exterior=[_MockSTPoint(long=t[0], lat=t[1]) for t in [(1, 0)]],
                 holes=[],
             ),
             {
@@ -364,9 +487,9 @@ def _generate_gis_type_sanitization_test_cases() -> list[
         ),
         (
             "downcast_poly_to_line",
-            TypeCodes.ST_POLYGON,
-            _STPolygon(
-                exterior=[_STPoint(long=t[0], lat=t[1]) for t in [(1, 0), (0, 1)]],
+            _MOCK_TYPE_ST_POLYGON,
+            _MockSTPolygon(
+                exterior=[_MockSTPoint(long=t[0], lat=t[1]) for t in [(1, 0), (0, 1)]],
                 holes=[],
             ),
             {
@@ -381,7 +504,6 @@ def _generate_gis_type_sanitization_test_cases() -> list[
     ]
 
 
-@pytest.mark.skipif(not ocient_is_installed(), reason="requires ocient dependencies")
 @pytest.mark.parametrize(
     "name,type_code,geo,expected", _generate_gis_type_sanitization_test_cases()
 )
@@ -393,16 +515,24 @@ def test_gis_type_sanitization(
         pytest.fail(f"no sanitizer for type code {type_code}")
         raise AssertionError()
 
-    type_sanitizer = _sanitized_ocient_type_codes.get(type_code, die)
-    actual = type_sanitizer(geo)
-    assert expected == actual
+    with (
+        patch.dict(
+            _sanitized_ocient_type_codes,
+            _MOCK_SANITIZED_TYPE_CODES,
+            clear=True,
+        ),
+        patch(
+            "superset.db_engine_specs.ocient._wkt_to_geo_json",
+            side_effect=_mock_wkt_to_geo_json,
+        ),
+    ):
+        type_sanitizer = _sanitized_ocient_type_codes.get(type_code, die)
+        actual = type_sanitizer(geo)
+        assert expected == actual
 
 
-@pytest.mark.skipif(not ocient_is_installed(), reason="requires ocient dependencies")
 def test_point_list_to_wkt() -> None:
-    from pyocient import _STPoint
-
     wkt = _point_list_to_wkt(
-        [_STPoint(long=t[0], lat=t[1]) for t in [(2, 0), (2, 1), (2, 0)]]
+        [_MockSTPoint(long=t[0], lat=t[1]) for t in [(2, 0), (2, 1), (2, 0)]]
     )
     assert wkt == "LINESTRING(2 0, 2 1, 2 0)"
