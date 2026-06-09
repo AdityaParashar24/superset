@@ -21,11 +21,13 @@ from typing import Any, Callable, List, Optional, Union
 from collections.abc import Iterator
 
 import yaml
+from superset.commands.chart.exceptions import ChartNotFoundError
+from superset.commands.dashboard.exceptions import DashboardNotFoundError
+from superset.commands.tag.exceptions import TagNotFoundError
 from superset.daos.chart import ChartDAO
 from superset.daos.dashboard import DashboardDAO
 from superset.extensions import feature_flag_manager
 from superset.tags.models import TagType
-from superset.commands.tag.exceptions import TagNotFoundError
 
 
 # pylint: disable=too-few-public-methods
@@ -70,14 +72,17 @@ class ExportTagsCommand:
                     dashboard_ids
                 ]  # Convert single int to list for consistency
 
-            dashboards = [
-                dashboard
-                for dashboard in (
-                    DashboardDAO.find_by_id(dashboard_id)
-                    for dashboard_id in dashboard_ids
-                )
-                if dashboard is not None
+            lookup = [
+                DashboardDAO.find_by_id(dashboard_id) for dashboard_id in dashboard_ids
             ]
+            missing = [
+                str(did)
+                for did, dash in zip(dashboard_ids, lookup, strict=True)
+                if dash is None
+            ]
+            if missing:
+                raise DashboardNotFoundError(dashboard_id=", ".join(missing))
+            dashboards = [d for d in lookup if d is not None]
 
             for dashboard in dashboards:
                 tags = dashboard.tags if hasattr(dashboard, "tags") else []
@@ -94,11 +99,15 @@ class ExportTagsCommand:
             if isinstance(chart_ids, int):
                 chart_ids = [chart_ids]  # Convert single int to list for consistency
 
-            charts = [
-                chart
-                for chart in (ChartDAO.find_by_id(chart_id) for chart_id in chart_ids)
-                if chart is not None
+            lookup = [ChartDAO.find_by_id(chart_id) for chart_id in chart_ids]
+            missing = [
+                str(cid)
+                for cid, chart in zip(chart_ids, lookup, strict=True)
+                if chart is None
             ]
+            if missing:
+                raise ChartNotFoundError()
+            charts = [c for c in lookup if c is not None]
 
             for chart in charts:
                 tags = chart.tags if hasattr(chart, "tags") else []
