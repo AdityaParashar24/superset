@@ -155,3 +155,58 @@ def test_export_tags_with_charts_dashboards(
         assert all(
             file_content_func() != "tag:\n- tag_1" for _, file_content_func in result
         )
+
+
+def test_export_tags_raises_dashboard_not_found(mocker: MockerFixture) -> None:
+    """
+    Test that ExportTagsCommand raises DashboardNotFoundError for invalid IDs.
+    """
+    from superset.commands.dashboard.exceptions import DashboardNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    mocker.patch(
+        "superset.commands.tag.export.DashboardDAO.find_by_id",
+        return_value=None,
+    )
+
+    with pytest.raises(DashboardNotFoundError):
+        ExportTagsCommand._file_content(dashboard_ids=[9999])
+
+
+def test_export_tags_raises_chart_not_found(mocker: MockerFixture) -> None:
+    """
+    Test that ExportTagsCommand raises ChartNotFoundError for invalid IDs.
+    """
+    from superset.commands.chart.exceptions import ChartNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    mocker.patch(
+        "superset.commands.tag.export.ChartDAO.find_by_id",
+        return_value=None,
+    )
+
+    with pytest.raises(ChartNotFoundError):
+        ExportTagsCommand._file_content(chart_ids=[9999])
+
+
+def test_export_tags_raises_dashboard_not_found_partial(
+    mocker: MockerFixture,
+) -> None:
+    """
+    Test that ExportTagsCommand raises when some dashboard IDs are invalid.
+    """
+    from unittest.mock import MagicMock
+
+    from superset.commands.dashboard.exceptions import DashboardNotFoundError
+    from superset.commands.tag.export import ExportTagsCommand
+
+    valid_dashboard = MagicMock()
+    valid_dashboard.tags = []
+
+    mocker.patch(
+        "superset.commands.tag.export.DashboardDAO.find_by_id",
+        side_effect=[valid_dashboard, None],
+    )
+
+    with pytest.raises(DashboardNotFoundError):
+        ExportTagsCommand._file_content(dashboard_ids=[1, 9999])
